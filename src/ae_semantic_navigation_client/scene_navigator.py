@@ -12,6 +12,7 @@ import matplotlib.pyplot as plt
 # This class will use one or more of our neural network models and navigate through a scene
 ##
 class SceneNavigator:
+    REGULAR_TURN_DEG = 20
     def __init__(self, action_generator):
         self.rnc = RobotNavigationControl()
         self.controller = None
@@ -197,12 +198,22 @@ class SceneNavigator:
                     self.rnc.execute_action("RotateRight", degrees=45, moveMagnitude=self.grid_size,
                                             grid_size=self.grid_size,
                                             adhere_to_grid=True)
+            elif next_move_str == "TURN90R":
+                for i in range(2):
+                    self.rnc.execute_action("RotateRight", degrees=45, moveMagnitude=self.grid_size,
+                                            grid_size=self.grid_size,
+                                            adhere_to_grid=True)
+            elif next_move_str == "TURN90L":
+                for i in range(2):
+                    self.rnc.execute_action("RotateLeft", degrees=45, moveMagnitude=self.grid_size,
+                                            grid_size=self.grid_size,
+                                            adhere_to_grid=True)
             elif next_move_str == "PAUSE":
                 continue
             else:
-                self.rnc.execute_action(next_move_str, degrees=45, moveMagnitude=self.grid_size, grid_size=self.grid_size,
+                self.rnc.execute_action(next_move_str, degrees=self.REGULAR_TURN_DEG, moveMagnitude=self.grid_size, grid_size=self.grid_size,
                                         adhere_to_grid=True)
-                self.show_top_down_map()
+                #self.show_top_down_map()
 
         # If we had to interrupt, then reset the interupt and clean up action generator
         if self.interrupt:

@@ -90,12 +90,25 @@ class ActionGenerator:
         pil_image_large = Image.fromarray(rgb_img_large)
 
         if self.image_receiver is not None:
-            vpr_info = self.image_receiver(pil_image_large)
-            if vpr_info is not None:
-                bboxes_to_cover, full_cover = vpr_info
+            img_receiver_info = self.image_receiver(pil_image_large)
+            if img_receiver_info is not None and "vpr_info" in img_receiver_info.keys():
+                bboxes_to_cover, full_cover = img_receiver_info['vpr_info']
             else:
                 bboxes_to_cover = None
                 full_cover = None
+
+            if img_receiver_info is not None and "special_cmd" in img_receiver_info.keys():
+                special_cmd = img_receiver_info['special_cmd']
+                print("SPECIAL CMD RECEIVED: ", special_cmd)
+            else:
+                special_cmd = None
+
+            if img_receiver_info is not None and "extra_obs" in img_receiver_info.keys():
+                extra_obs = img_receiver_info['extra_obs']
+                print("EXTRA OBS RECEIVED: ", extra_obs)
+            else:
+                extra_obs = None
+
             self.last_image_large = pil_image_large
 
         # If we got back bbox_to_cover then we need to ablate that in the image before passing back to the SNP
@@ -173,6 +186,10 @@ class ActionGenerator:
             'bytes': img_array.tobytes(),
         }
 
+        # if we have extra observation fields to add, then doing that here
+        if extra_obs is not None:
+            self._cur_obs.update(extra_obs)
+
         # Send request
         self.socket.send_pyobj(self._cur_obs)
 
@@ -194,6 +211,8 @@ class ActionGenerator:
         if self.steps_after_reset <= 15:
             next_move_str = "PAUSE"
             #print("AE: PAUSING AFTER RESET")
+        elif special_cmd is not None:
+            next_move_str = special_cmd
         else:
             next_move_str = index_to_action(response['action_bits']['action'])  # <- this needs to talk to Jetson over ZMQ and pass it the image
 
@@ -250,13 +269,26 @@ class SNPType(Enum):
     ROOM_CENTRE_FINDER = 1
     DOOR_FINDER = 2
     PERIMETER_WALKER = 3
-    RANDOM_ROTATOR = 4
+    DIRECTED_DOOR_FINDER = 4
+    RANDOM_ROTATOR = 5
+
+    def short_code(self):
+        if self is SNPType.ROOM_CENTRE_FINDER:
+            return "RC"
+        elif self is SNPType.DOOR_FINDER:
+            return "DR"
+        elif self is SNPType.PERIMETER_WALKER:
+            return "PER"
+        elif self is SNPType.DIRECTED_DOOR_FINDER:
+            return "DDR"
+        return NotImplemented
 
 class SemanticNavigationClient:
     LLM_PORT = 5555
-    DR_NAV_PORT = 5556
-    RC_NAV_PORT = 5557
-    PER_NAV_PORT = 5558
+    DR_NAV_PORT = 5556 # door finder
+    RC_NAV_PORT = 5557 # room centre finder
+    PER_NAV_PORT = 5558 # perimeter walker
+    DDR_NAV_PORT = 5559 # directed door finder
     # Images for VPR (Visual Place Recognition)
     IMGS_TO_KEEP = 100
     IMGS_TO_EMBED = 10
@@ -284,12 +316,17 @@ class SemanticNavigationClient:
         # Perimeter navigation container
         self.per_socket = self.context.socket(zmq.REQ)  # REQuest socket
         self.per_socket.connect(f"tcp://{jetson_ip}:{self.PER_NAV_PORT}")
-        print(f"Connected to Jetson RoomCentre navigation container at {jetson_ip}:{self.PER_NAV_PORT}")
+        print(f"Connected to Jetson PerimeterWalker navigation container at {jetson_ip}:{self.PER_NAV_PORT}")
+
+        self.ddr_socket = self.context.socket(zmq.REQ)  # REQuest socket
+        self.ddr_socket.connect(f"tcp://{jetson_ip}:{self.DDR_NAV_PORT}")
+        print(f"Connected to Jetson DirectedDoor navigation container at {jetson_ip}:{self.DDR_NAV_PORT}")
 
         # Local AI2-Thor simulation and action generators that talk to Dreamer models on Jetson:
         self.rc_action_gen = ActionGenerator(self.rc_socket)
         self.dr_action_gen = ActionGenerator(self.dr_socket)
         self.per_action_gen = ActionGenerator(self.per_socket)
+        self.ddr_action_gen = ActionGenerator(self.ddr_socket)
         self.rr_action_gen = RandomRotationActionGen()
         self.current_active_action_gen = None
         self.scene_navigator = SceneNavigator(self.rc_action_gen)
@@ -328,6 +365,7 @@ class SemanticNavigationClient:
         self.main_commands = deque()
 
         self.door_transitions_stored = 0
+        self.dir_doors_stored = 0
         self.anchor_points_stored = 0
         # when we start, we will start with RC SNP and we can assume that transition has happened - namely
         # from NOT_CLASSIFIED to whatever we are going to classify first.
@@ -732,6 +770,21 @@ class SemanticNavigationClient:
                 print(f"I am 100% sure I am walking from {best_match['room_from']} to {best_match['room_to']}, conf = {best_match['similarity']}")
                 #self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
 
+        # If we're doing a DirDoor SNP, then we want to look at all bboxes of doors in this picture and find out
+        # if any of them is what we want to go through. If so, then calculate direction and pass that in the observation.
+        door_dir = 0.0 # marking as invisible for now
+        if self.current_active_SNP == SNPType.DIRECTED_DOOR_FINDER:
+            for di in doors_info:
+                door_img = self.crop_bbox_from_pil(pil_image, di['bbox'])
+                if self.is_this_selected_directed_door(pil_image, door_img):
+                    _, _, is_centered, metrics = self.check_door_proximity(di['bbox'])
+                    if is_centered:
+                        door_dir = 2.0
+                    elif metrics['pixel_offset'] < 0.0: # door is on the left
+                        door_dir = 1.0
+                    elif metrics['pixel_offset'] >= 0.0: # door is on the left
+                        door_dir = 3.0
+
         if room_transition_spotted:
             #print("TRANS DR: ", self.room_type_id_last10, self.prev_room_type, self.current_room_type)
             print("TRANS DR: ", self.prev_room_type, self.current_room_type)
@@ -739,17 +792,19 @@ class SemanticNavigationClient:
         # TODO: Do we honour the SNP terminating the episode after it's been at it for too long?
 
         # The boolean parameter here determines whether we will have the whole picture grayed out (True) or just the door (False)
-        return (bboxes_to_cover, False)
+        return {'vpr_info': (bboxes_to_cover, False), 'extra_obs': {'doordir': door_dir}}
 
     def recognize_doors_in_single_image(self, pil_image, item_infos):
         doors_info = []
         for item in item_infos:
             if item['name'] == 'OPENDOOR':
                 bbox = item['bbox']
+                yolo_trc = {'yolo_trc': item['track_id']}
                 # If we've spotted an OPENDOOR, then let's query if this door has been seen from other
                 # angles and distances. And if we know this door and it is leading where we don't want to go,
                 # then we may want to paint over it.
                 door_analysis = self.analyze_door(pil_image, bbox)
+                door_analysis.update(yolo_trc) # adding YOLO track ID to the analysis results
                 doors_info.append(door_analysis)
                 # door_analysis['door_info'] contains ID, room_from, room_to and similarity
                 # door_analysis itself also contains door_known and bbox
@@ -777,7 +832,7 @@ class SemanticNavigationClient:
         door_only_pic = self.crop_bbox_from_pil(pil_image, bbox)
         # If we've spotted an OPENDOOR, then let's query if this door has been seen from other
         # angles and distances.
-        stored_door_info = self.qry_door_pics_of_transition(door_only_pic)
+        stored_door_info = self.qry_door_pics_of_transition(door_only_pic, source_snp=self.current_active_SNP.short_code())
         door_info = dict()
         door_known = False
 
@@ -819,6 +874,8 @@ class SemanticNavigationClient:
             self.rc_action_gen.reset()
         elif self.current_active_SNP == SNPType.PERIMETER_WALKER:
             self.per_action_gen.reset()
+        elif self.current_active_SNP == SNPType.DIRECTED_DOOR_FINDER:
+            self.ddr_action_gen.reset()
 
     def process_incoming_image_rc(self, pil_image):
         '''
@@ -851,6 +908,10 @@ class SemanticNavigationClient:
             #print("TRANS PER: ", self.room_type_id_last10, self.prev_room_type, self.current_room_type)
             if (self.prev_room_type != self.current_room_type):
                 print("TRANS PER: ", self.prev_room_type, self.current_room_type)
+
+        # If we want some special command to be executed before real command (e.g. to turn away from the doors), then
+        # we will set this to a dictionary containing special_cmd key
+        ret_val = None
 
         # Not sure what else we might want to do in the perimeter finder - at least for now while I'm focussing on environment exploration.
 
@@ -890,10 +951,6 @@ class SemanticNavigationClient:
         #             #print("AE: per not reset, unknown door not qualified: ", metrics, " self.current_room_type: ", self.current_room_type)
         #             pass
 
-        all_door_bboxes = [di['bbox'] for di in doors_info]
-
-        # doors_info['door_info'] contains ID, room_from, room_to and similarity
-        # doors_info itself also contains door_known and bbox
         # Here in PER SNP we want to collect info about the doors that we see. Later in DR SNP we might need to use
         # this data to decide if we want to paint over a specific door or not. For example if we only have
         # one door in a room, then we may not want to stop the agent going through it even if it already
@@ -901,21 +958,29 @@ class SemanticNavigationClient:
         for di in doors_info: self.collect_door_in_this_room(di)
 
         # TODO: If we see a door nearby, can we turn away from it?
-        if len(all_door_bboxes) > 0:
-            for bbox in all_door_bboxes:
+        #print("len(all_door_bboxes) = ", len(all_door_bboxes))
+        if len(doors_info) > 0:
+            for di in doors_info:
+                # apart from bbox, we also have here a door_known Flag
+                # and door_info collection containing ID stored in vector database if present or -1 if not.
+                # door_info collection also contains room_from, room_to and similarity
+                bbox = di['bbox']
                 door_is_near, occupancy, door_is_centered, metrics = self.check_door_proximity(bbox)
+                print("door params = ", door_is_near, occupancy, door_is_centered, metrics)
                 if (door_is_near
                         and not (self.is_room_nonsense(
                             self.current_room_type))  # if we don't know what room we're in, then we must either relax classification criterion in self.is_this_door_known(...) or not classify here for known door
                 ):#and door_is_centered):
-
+                    #print("H1")
                     is_door_anchored, anchor_id = self.are_last_x_steps_anchored()
                     if is_door_anchored:
+                        #print("H1.1")
                         # if the door is good, but the view IS anchored, then we have detected a loop and want to break it -
                         # either now or after another occurence in which case we'll need the record ID from Vector DB.
                         self.register_anchor_id(anchor_id)
                         #print("ANCHOR ID: ", anchor_id, " len: ", self.anchor_ids[anchor_id])
                         if self.anchor_ids[anchor_id] > 1:
+                            #print("H1.1.1")
                             #print("AE: PER a loop was detected: ", metrics)
                             # self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
                             # break
@@ -932,54 +997,90 @@ class SemanticNavigationClient:
 
                             if qry_result and qry_result['success'] and len(qry_result['qry_results']) > 0:
                                 best_match = qry_result['qry_results'][0]
+                                #print("H1.1.1.1")
                                 if best_match['similarity'] >= 0.80:
+                                    #print("H1.1.1.1.1")
                                     # The image we're looking at is a gateway to some room. If it is the same as
                                     # self.last_dr_SNP_confirmed_room then we can assume that we're returning to the room we came from.
                                     if best_match['room_to'] == self.last_dr_SNP_confirmed_room.name:
+                                        #print("H1.1.1.1.1.1")
                                         print("AE: PER interrupting to go back to where we came from")
                                         self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
                                         break
                                     else:
-                                        print("AE: Didn't qualify for the door leading back: conf = ", best_match['similarity'], " room in DB: ", best_match['room_to'], " cur room: ", self.last_dr_SNP_confirmed_room.name)
-                                        # so it wasn't a door leading back, but loop nonetheless. What should we do? Interrupt?
-                                        # Perhaps let's interrupt if we've seen it third time already
-                                        if self.anchor_ids[anchor_id] > 2:
-                                            self.per_SNP_broke_out_of_loop = True
-                                            self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
-                                            print("Interrupting because self.anchor_ids[anchor_id] = ", self.anchor_ids[anchor_id])
-                                            break
+                                        #print("H1.1.1.1.1.2")
+                                        ret_val, break_or_not = self.handle_anchor_count_and_special_cmd(anchor_id, metrics,
+                                                                                                         msg="AE: Didn't qualify for the door leading back: conf = " + str(best_match['similarity']) + " room in DB: " + str(best_match['room_to']) + " cur room: " + str(self.last_dr_SNP_confirmed_room.name))
+                                        if break_or_not: break
                                 else:
-                                    print("AE: Didn't match known door: conf = ", best_match['similarity'],
-                                          " room in DB: ", best_match['room_to'], " cur room: ",
-                                          self.last_dr_SNP_confirmed_room.name)
-                                    # So not really a door that we know, but it was still a loop
-                                    if self.anchor_ids[anchor_id] > 2:
-                                        self.per_SNP_broke_out_of_loop = True
-                                        self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
-                                        print("Interrupting because self.anchor_ids[anchor_id] = ", self.anchor_ids[anchor_id])
-                                        break
+                                    #print("H1.1.1.1.2")
+                                    ret_val, break_or_not = self.handle_anchor_count_and_special_cmd(anchor_id, metrics,
+                                                                                                     msg="AE: Didn't match known door: conf = " + str(best_match['similarity']) + " room in DB: " + str(best_match['room_to']) + " cur room: " + str(self.last_dr_SNP_confirmed_room.name))
+                                    if break_or_not: break
                             else:
+                                #print("H1.1.1.2")
                                 # Such Image hasn't been embedded at all, but we do have a loop detected on an anchor. We probably
                                 # never switched on DR SNP for this room yet.
-                                if self.anchor_ids[anchor_id] > 2:
-                                    self.per_SNP_broke_out_of_loop = True
-                                    self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
-                                    print("Door unknwon... Interrupting because self.anchor_ids[anchor_id] = ",
-                                          self.anchor_ids[anchor_id])
-                                    break
+                                ret_val, break_or_not = self.handle_anchor_count_and_special_cmd(anchor_id, metrics,
+                                                                                                 msg = "Door unknwon... Interrupting because self.anchor_ids[anchor_id] = " + str(self.anchor_ids[anchor_id]))
+                                if break_or_not: break
+                        else:
+                            #print("H1.1.2")
+                            # door visible, but not acted upon because anchor registered for the first time
+                            ret_val, break_or_not = self.handle_anchor_count_and_special_cmd("-1", metrics,
+                                                                                             msg="First anchor door... checking if need to turn away")
                     else:
+                        #print("H1.2")
                         # if we have a good door in view and the last few steps are not anchored, then remember this anchor
                         self.store_last_x_steps_anchor_view(self.current_room_type)
+                        # TODO: Store this door here into the VectorDB and calculate the direction. Then compare
+                        #    all future door sightings with this embedding and if it is similar, then just keep updating
+                        #    the embedding for this door and keep calculating direction while navigating through it with
+                        #    DirDoor SNP.
+                        door_img = self.crop_bbox_from_pil(pil_image, bbox)
+                        self.store_directed_door(pil_image, door_img)
                         print("AE: PER interrupting to explore a new door: ", metrics)
                         self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
                         break
                 else:
+                    #print("H2")
+                    # either the door is not near or current room is nonsense. Let's see if we need to turn away from
+                    # that door, so pass anchor_id = -1 to avoid doing anything else
+                    ret_val, break_or_not = self.handle_anchor_count_and_special_cmd("-1", metrics, msg="Some odd door... checking if need to turn away")
                     # Here we should probably clear the self.prev_anchor_id so that we can start looking at it again
                     #print("DOOR PROX NOQUAL: ", door_is_near, occupancy, door_is_centered, metrics, self.current_room_type)
                     self.prev_anchor_id = -1
         else:
+            # no door seen
             # Here we should probably clear the self.prev_anchor_id so that we can start looking at it again
             self.prev_anchor_id = -1
+
+        return ret_val
+
+    def handle_anchor_count_and_special_cmd(self, anchor_id, metrics, msg = ""):
+        ret_val = None
+        break_or_not = False
+        if len(msg) > 0: print(msg)
+        if anchor_id != "-1" and self.anchor_ids[anchor_id] > 2:
+            self.per_SNP_broke_out_of_loop = True
+            self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
+            print("Door unknwon... Interrupting because self.anchor_ids[anchor_id] = ",
+                  self.anchor_ids[anchor_id])
+            break_or_not = True
+        else:
+            # we have only seen this door less than 3 times, but if we're in PER SNP, then we
+            # want to prevent accidental walks through a door, so let's turn away from it.
+            # To decide which direction we turn, we need to look at the metrics, which is
+            # a dictionary like this: {'occupancy_ratio': 0.7003, 'normalized_offset': 0.4152, 'pixel_offset': 249.12026977539062}
+            if metrics['occupancy_ratio'] > 0.90 and metrics['normalized_offset'] < 0.25:
+                if metrics['pixel_offset'] >= 0.0:  # door is to the right
+                    ret_val = {'special_cmd': "TURN90R"}
+                elif metrics['pixel_offset'] < 0.0:  # door is to the left
+                    ret_val = {'special_cmd': "TURN90L"}
+                print("SPECIAL CMD ISSUED: ", ret_val)
+                break_or_not = False
+
+        return ret_val, break_or_not
 
     def store_last_x_steps_anchor_view(self, current_room):
         """
@@ -1411,6 +1512,25 @@ class SemanticNavigationClient:
         self.store_door_pics_and_fpvs_after_perimeter_SNP()
         print("AE: PERIMETER_WALKER ended")
 
+    def go_to_next_room_directed(self):
+        """
+        Use remote DreamerV3 model on Jetson to go through the door directed to and into the next room
+        :return:
+        """
+        # NOTE: we don't have a separate image processing function for DirectedDoor. Instead we share the one with
+        # regular door navigator, reusing self.process_incoming_image_dr.
+        self.ddr_action_gen.set_image_receiver(self.process_incoming_image_dr)
+        self.ddr_action_gen.set_client_procedure_for_snp_reset(self.actions_to_do_when_snp_reset)
+        self.current_active_action_gen = self.ddr_action_gen
+        self.scene_navigator.set_action_gen(self.current_active_action_gen)
+        self.current_active_SNP = SNPType.DIRECTED_DOOR_FINDER
+        print("AE: DIRECTED_DOOR_FINDER started")
+        self.scene_navigator.navigate_to_goal()
+        self.current_active_SNP = SNPType.NONE
+        # trigger here a transition to a new room - store door images that we may have just seen
+        self.prepare_door_pics_and_fpvs_after_door_SNP()
+        print("AE: DIRECTED_DOOR_FINDER ended")
+
     def do_random_rotation(self):
         """
         Just rotate in place (yaw) either left or right anything between 45 and 180 degrees.
@@ -1422,6 +1542,121 @@ class SemanticNavigationClient:
         self.current_active_SNP = SNPType.RANDOM_ROTATOR
         self.scene_navigator.navigate_to_goal()
         self.current_active_SNP = SNPType.NONE
+
+    def store_directed_door(self, whole_img, door_img):
+        """
+        Take the current image and send it to server to store as an embedding so that we can follow this door using
+        the DirDoor SNP. If we loose sight of the door, then we can use this embedding to detect if we're seeing the
+        right door again.
+
+        Args:
+
+        :param door_img:
+        :return:
+
+        Returns:
+            success flag or None if error
+        """
+        # Serialize the images
+        whole_img_stacked = np.stack([whole_img])
+        door_img_stacked = np.stack([door_img])
+        data = {
+            'shape_w': whole_img_stacked.shape,
+            'dtype_w': str(whole_img_stacked.dtype),
+            'bytes_w': whole_img_stacked.tobytes(),
+            'shape_d': door_img_stacked.shape,
+            'dtype_d': str(door_img_stacked.dtype),
+            'bytes_d': door_img_stacked.tobytes(),
+            'action': "store_directed_door",
+            'module': "path_comparator"
+        }
+
+        ## debug
+        self.dir_doors_stored += 1
+        path_id = "dirdoor_" + str(self.dir_doors_stored)
+        os.makedirs(path_id, exist_ok=True)
+        cnt = 0
+        cv2.imwrite(os.path.join(path_id, str(cnt) + ".png"), door_img)
+        ## /debug
+
+        # Send request
+        self.llm_socket.send_pyobj(data)
+
+        # Wait for response (this BLOCKS until Jetson replies)
+        try:
+            response = self.llm_socket.recv_pyobj()
+            return response
+        except zmq.ZMQError as e:
+            print(f"Error receiving response: {e}")
+            return None
+
+    def is_this_selected_directed_door(self, whole_img, door_img):
+        res = self.qry_directed_door(whole_img, door_img)
+        # if res is None: return False
+        # if not res['success']: return False
+        # res = res['qry_results']
+        # if len(res) < 1: return False
+        # if res[0]['similarity'] < 0.8: return False
+        print("DDR Image analysis: ", res)
+        if (res is None or not res['success']
+                or len(res['qry_results']) < 1
+                or res['qry_results'][0]['similarity'] < 0.8
+                or res['qry_results'][0]['similarity_d'] < 0.8):
+            return False
+        else:
+            return True
+
+    def qry_directed_door(self, whole_img, door_img):
+        """
+        Send a collection of images, representing a door entrance, to server and get back results of similar doors if any.
+
+        Args:
+            image_np: numpy array (x, H, W, C) in BGR order (typical from OpenCV/AI2-THOR)
+
+        Returns:
+            success flag or None if error
+        """
+        # Serialize the images
+        whole_img_stacked = np.stack([whole_img])
+        door_img_stacked = np.stack([door_img])
+        data = {
+            'shape_w': whole_img_stacked.shape,
+            'dtype_w': str(whole_img_stacked.dtype),
+            'bytes_w': whole_img_stacked.tobytes(),
+            'shape_d': door_img_stacked.shape,
+            'dtype_d': str(door_img_stacked.dtype),
+            'bytes_d': door_img_stacked.tobytes(),
+            'action': "qry_directed_door",
+            'module': "path_comparator"
+        }
+
+        # Send request
+        self.llm_socket.send_pyobj(data)
+
+        # Wait for response (this BLOCKS until Jetson replies)
+        try:
+            response = self.llm_socket.recv_pyobj()
+            return response
+        except zmq.ZMQError as e:
+            print(f"Error receiving response: {e}")
+            return None
+
+    def clear_all_directed_doors_in_db(self):
+        data = {
+            'action': "clear_all_directed_doors",
+            'module': "path_comparator"
+        }
+
+        # Send request
+        self.llm_socket.send_pyobj(data)
+
+        # Wait for response (this BLOCKS until Jetson replies)
+        try:
+            response = self.llm_socket.recv_pyobj()
+            return response
+        except zmq.ZMQError as e:
+            print(f"Error receiving response at clear_all_directed_doors_in_db: {e}")
+            return None
 
     def store_door_images_of_transition(self, door_pics_infos_to_store, room_from, room_to, source_snp = "DR"):
         """
@@ -1765,8 +2000,9 @@ if __name__ == "__main__":
         #agent.add_main_command(agent.go_to_room_centre)
         #agent.do_random_rotation()
         agent.add_main_command(agent.go_to_perimeter_of_room)
+        agent.add_main_command(agent.go_to_next_room_directed)
         #agent.do_random_rotation()
-        agent.add_main_command(agent.go_to_next_room)
+        #agent.add_main_command(agent.go_to_next_room)
         #agent.do_random_rotation()
 
     agent.do_work()
