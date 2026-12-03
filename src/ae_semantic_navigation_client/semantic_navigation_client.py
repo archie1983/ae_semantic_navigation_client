@@ -105,7 +105,7 @@ class ActionGenerator:
 
             if img_receiver_info is not None and "extra_obs" in img_receiver_info.keys():
                 extra_obs = img_receiver_info['extra_obs']
-                print("EXTRA OBS RECEIVED: ", extra_obs)
+                #print("EXTRA OBS RECEIVED: ", extra_obs)
             else:
                 extra_obs = None
 
@@ -784,6 +784,9 @@ class SemanticNavigationClient:
                         door_dir = 1.0
                     elif metrics['pixel_offset'] >= 0.0: # door is on the left
                         door_dir = 3.0
+
+                    # update the selected door with the latest image
+                    self.store_directed_door(pil_image, door_img)
 
         if room_transition_spotted:
             #print("TRANS DR: ", self.room_type_id_last10, self.prev_room_type, self.current_room_type)
@@ -1529,7 +1532,9 @@ class SemanticNavigationClient:
         self.current_active_SNP = SNPType.NONE
         # trigger here a transition to a new room - store door images that we may have just seen
         self.prepare_door_pics_and_fpvs_after_door_SNP()
+        self.clear_all_directed_doors_in_db()
         print("AE: DIRECTED_DOOR_FINDER ended")
+        #exit()
 
     def do_random_rotation(self):
         """
@@ -1576,7 +1581,8 @@ class SemanticNavigationClient:
         path_id = "dirdoor_" + str(self.dir_doors_stored)
         os.makedirs(path_id, exist_ok=True)
         cnt = 0
-        cv2.imwrite(os.path.join(path_id, str(cnt) + ".png"), door_img)
+        cv2.imwrite(os.path.join(path_id, str(cnt) + ".png"), np.array(door_img))
+        cv2.imwrite(os.path.join(path_id, str(cnt) + "w.png"), np.array(whole_img))
         ## /debug
 
         # Send request
@@ -1592,19 +1598,20 @@ class SemanticNavigationClient:
 
     def is_this_selected_directed_door(self, whole_img, door_img):
         res = self.qry_directed_door(whole_img, door_img)
+        ret_val = False
         # if res is None: return False
         # if not res['success']: return False
         # res = res['qry_results']
         # if len(res) < 1: return False
         # if res[0]['similarity'] < 0.8: return False
-        print("DDR Image analysis: ", res)
-        if (res is None or not res['success']
-                or len(res['qry_results']) < 1
-                or res['qry_results'][0]['similarity'] < 0.8
-                or res['qry_results'][0]['similarity_d'] < 0.8):
-            return False
-        else:
-            return True
+        if (res is not None and res['success']
+                and len(res['qry_results']) > 0
+                and res['qry_results'][0]['similarity'] >= 0.7
+                and res['qry_results'][0]['similarity_d'] >= 0.7):
+            ret_val = True
+        print(f"DDR Image analysis: {ret_val} {res['qry_results'][0]}")
+
+        return ret_val
 
     def qry_directed_door(self, whole_img, door_img):
         """
