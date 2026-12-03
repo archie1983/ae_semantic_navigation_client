@@ -1008,6 +1008,9 @@ class SemanticNavigationClient:
                                     if best_match['room_to'] == self.last_dr_SNP_confirmed_room.name:
                                         #print("H1.1.1.1.1.1")
                                         print("AE: PER interrupting to go back to where we came from")
+                                        # Store this door for DDR SNP
+                                        door_img = self.crop_bbox_from_pil(pil_image, bbox)
+                                        self.store_directed_door(pil_image, door_img)
                                         self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
                                         break
                                     else:
@@ -1578,11 +1581,10 @@ class SemanticNavigationClient:
 
         ## debug
         self.dir_doors_stored += 1
-        path_id = "dirdoor_" + str(self.dir_doors_stored)
+        path_id = "dirdoor"
         os.makedirs(path_id, exist_ok=True)
-        cnt = 0
-        cv2.imwrite(os.path.join(path_id, str(cnt) + ".png"), np.array(door_img))
-        cv2.imwrite(os.path.join(path_id, str(cnt) + "w.png"), np.array(whole_img))
+        cv2.imwrite(os.path.join(path_id, str(self.dir_doors_stored) + ".png"), np.array(door_img))
+        cv2.imwrite(os.path.join(path_id, str(self.dir_doors_stored) + "w.png"), np.array(whole_img))
         ## /debug
 
         # Send request
