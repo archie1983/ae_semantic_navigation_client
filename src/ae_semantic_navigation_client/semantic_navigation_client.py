@@ -1010,17 +1010,20 @@ class SemanticNavigationClient:
                                         print("AE: PER interrupting to go back to where we came from")
                                         # Store this door for DDR SNP
                                         door_img = self.crop_bbox_from_pil(pil_image, bbox)
+                                        # store this door embedding for DDR SNP to direct to
                                         self.store_directed_door(pil_image, door_img)
                                         self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
                                         break
                                     else:
                                         #print("H1.1.1.1.1.2")
                                         ret_val, break_or_not = self.handle_anchor_count_and_special_cmd(anchor_id, metrics,
+                                                                                                         pil_image, bbox,
                                                                                                          msg="AE: Didn't qualify for the door leading back: conf = " + str(best_match['similarity']) + " room in DB: " + str(best_match['room_to']) + " cur room: " + str(self.last_dr_SNP_confirmed_room.name))
                                         if break_or_not: break
                                 else:
                                     #print("H1.1.1.1.2")
                                     ret_val, break_or_not = self.handle_anchor_count_and_special_cmd(anchor_id, metrics,
+                                                                                                     pil_image, bbox,
                                                                                                      msg="AE: Didn't match known door: conf = " + str(best_match['similarity']) + " room in DB: " + str(best_match['room_to']) + " cur room: " + str(self.last_dr_SNP_confirmed_room.name))
                                     if break_or_not: break
                             else:
@@ -1028,12 +1031,14 @@ class SemanticNavigationClient:
                                 # Such Image hasn't been embedded at all, but we do have a loop detected on an anchor. We probably
                                 # never switched on DR SNP for this room yet.
                                 ret_val, break_or_not = self.handle_anchor_count_and_special_cmd(anchor_id, metrics,
+                                                                                                 pil_image, bbox,
                                                                                                  msg = "Door unknwon... Interrupting because self.anchor_ids[anchor_id] = " + str(self.anchor_ids[anchor_id]))
                                 if break_or_not: break
                         else:
                             #print("H1.1.2")
                             # door visible, but not acted upon because anchor registered for the first time
                             ret_val, break_or_not = self.handle_anchor_count_and_special_cmd("-1", metrics,
+                                                                                             pil_image, bbox,
                                                                                              msg="First anchor door... checking if need to turn away")
                     else:
                         #print("H1.2")
@@ -1052,7 +1057,7 @@ class SemanticNavigationClient:
                     #print("H2")
                     # either the door is not near or current room is nonsense. Let's see if we need to turn away from
                     # that door, so pass anchor_id = -1 to avoid doing anything else
-                    ret_val, break_or_not = self.handle_anchor_count_and_special_cmd("-1", metrics, msg="Some odd door... checking if need to turn away")
+                    ret_val, break_or_not = self.handle_anchor_count_and_special_cmd("-1", metrics, pil_image, bbox, msg="Some odd door... checking if need to turn away")
                     # Here we should probably clear the self.prev_anchor_id so that we can start looking at it again
                     #print("DOOR PROX NOQUAL: ", door_is_near, occupancy, door_is_centered, metrics, self.current_room_type)
                     self.prev_anchor_id = -1
@@ -1063,7 +1068,7 @@ class SemanticNavigationClient:
 
         return ret_val
 
-    def handle_anchor_count_and_special_cmd(self, anchor_id, metrics, msg = ""):
+    def handle_anchor_count_and_special_cmd(self, anchor_id, metrics, pil_image, bbox, msg = ""):
         ret_val = None
         break_or_not = False
         if len(msg) > 0: print(msg)
@@ -1072,6 +1077,11 @@ class SemanticNavigationClient:
             self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
             print("Door unknwon... Interrupting because self.anchor_ids[anchor_id] = ",
                   self.anchor_ids[anchor_id])
+
+            # store this door embedding for DDR SNP to direct to
+            door_img = self.crop_bbox_from_pil(pil_image, bbox)
+            self.store_directed_door(pil_image, door_img)
+
             break_or_not = True
         else:
             # we have only seen this door less than 3 times, but if we're in PER SNP, then we
