@@ -786,7 +786,10 @@ class SemanticNavigationClient:
                         door_dir = 3.0
 
                     # update the selected door with the latest image
-                    self.store_directed_door(pil_image, door_img)
+                    self.store_directed_door(pil_image, door_img, self.current_room_type)
+                    print("Y", sep="", end="")
+                else:
+                    print("N", sep="", end="")
 
         if room_transition_spotted:
             #print("TRANS DR: ", self.room_type_id_last10, self.prev_room_type, self.current_room_type)
@@ -1011,7 +1014,7 @@ class SemanticNavigationClient:
                                         # Store this door for DDR SNP
                                         door_img = self.crop_bbox_from_pil(pil_image, bbox)
                                         # store this door embedding for DDR SNP to direct to
-                                        self.store_directed_door(pil_image, door_img)
+                                        self.store_directed_door(pil_image, door_img, self.current_room_type)
                                         self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
                                         break
                                     else:
@@ -1049,7 +1052,7 @@ class SemanticNavigationClient:
                         #    the embedding for this door and keep calculating direction while navigating through it with
                         #    DirDoor SNP.
                         door_img = self.crop_bbox_from_pil(pil_image, bbox)
-                        self.store_directed_door(pil_image, door_img)
+                        self.store_directed_door(pil_image, door_img, self.current_room_type)
                         print("AE: PER interrupting to explore a new door: ", metrics)
                         self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
                         break
@@ -1080,7 +1083,7 @@ class SemanticNavigationClient:
 
             # store this door embedding for DDR SNP to direct to
             door_img = self.crop_bbox_from_pil(pil_image, bbox)
-            self.store_directed_door(pil_image, door_img)
+            self.store_directed_door(pil_image, door_img, self.current_room_type)
 
             break_or_not = True
         else:
@@ -1336,7 +1339,7 @@ class SemanticNavigationClient:
 
             self.reset_seen_objs()
             self.reset_doors_in_current_transition_run()
-            self.reset_door_transition_pics()
+            self.reset_door_transition_pics() # next will be walking through a door, so we want it to detect a new transition
             self.reset_anchor_ids()
 
     def store_tracked_pics_for_debug(self, target_tracks):
@@ -1474,6 +1477,9 @@ class SemanticNavigationClient:
                 else:
                     print("AE: Room transition triggered, but not door pictures available: ", [item['track_id'] for item in self.doors_in_current_transition_run.values()])
 
+                # if we're processing a room transition, then we're bound to have something in the DirDoor SNP records. Let's complete them
+                self.complete_directed_door()
+
                 self.reset_seen_objs()
                 self.reset_doors_in_current_transition_run()
                 self.reset_door_transition_pics()
@@ -1545,7 +1551,12 @@ class SemanticNavigationClient:
         self.current_active_SNP = SNPType.NONE
         # trigger here a transition to a new room - store door images that we may have just seen
         self.prepare_door_pics_and_fpvs_after_door_SNP()
-        self.clear_all_directed_doors_in_db()
+        #self.clear_all_directed_doors_in_db()
+
+        if not self.transition_likely_happened:
+            # delete incomplete DDR records since we can't complete them. This can happen if DirDoor SNP failed to transit through a door
+            self.clear_incomplete_directed_doors()
+
         print("AE: DIRECTED_DOOR_FINDER ended")
         #exit()
 
@@ -1561,7 +1572,7 @@ class SemanticNavigationClient:
         self.scene_navigator.navigate_to_goal()
         self.current_active_SNP = SNPType.NONE
 
-    def store_directed_door(self, whole_img, door_img):
+    def store_directed_door(self, whole_img, door_img, room_from):
         """
         Take the current image and send it to server to store as an embedding so that we can follow this door using
         the DirDoor SNP. If we loose sight of the door, then we can use this embedding to detect if we're seeing the
@@ -1575,6 +1586,7 @@ class SemanticNavigationClient:
         Returns:
             success flag or None if error
         """
+        assert(not self.is_room_nonsense(room_from))
         # Serialize the images
         whole_img_stacked = np.stack([whole_img])
         door_img_stacked = np.stack([door_img])
@@ -1585,6 +1597,7 @@ class SemanticNavigationClient:
             'shape_d': door_img_stacked.shape,
             'dtype_d': str(door_img_stacked.dtype),
             'bytes_d': door_img_stacked.tobytes(),
+            'room_from': room_from.name,
             'action': "store_directed_door",
             'module': "path_comparator"
         }
@@ -1608,8 +1621,48 @@ class SemanticNavigationClient:
             print(f"Error receiving response: {e}")
             return None
 
+    def complete_directed_door(self, room_to):
+        '''
+        Complete the currently stored and active directed door and turn it into a door transition by storing the new room_to parameter (room_from is already there)
+        :param room_to:
+        :return:
+        '''
+        data = {
+            'action': "complete_directed_door",
+            'module': "path_comparator",
+            'room_to': room_to.name
+        }
+
+        # Send request
+        self.llm_socket.send_pyobj(data)
+
+        # Wait for response (this BLOCKS until Jetson replies)
+        try:
+            response = self.llm_socket.recv_pyobj()
+            return response
+        except zmq.ZMQError as e:
+            print(f"Error receiving response at complete_directed_door: {e}")
+            return None
+
+    def clear_incomplete_directed_doors(self):
+        data = {
+            'action': "clear_incomplete_directed_doors",
+            'module': "path_comparator"
+        }
+
+        # Send request
+        self.llm_socket.send_pyobj(data)
+
+        # Wait for response (this BLOCKS until Jetson replies)
+        try:
+            response = self.llm_socket.recv_pyobj()
+            return response
+        except zmq.ZMQError as e:
+            print(f"Error receiving response at clear_incomplete_directed_doors: {e}")
+            return None
+
     def is_this_selected_directed_door(self, whole_img, door_img):
-        res = self.qry_directed_door(whole_img, door_img)
+        res = self.qry_directed_door(whole_img, door_img, complete_only=False) # complete_only = False because we want to query currently directed door
         ret_val = False
         # if res is None: return False
         # if not res['success']: return False
@@ -1625,12 +1678,14 @@ class SemanticNavigationClient:
 
         return ret_val
 
-    def qry_directed_door(self, whole_img, door_img):
+    def qry_directed_door(self, whole_img, door_img, complete_only=True):
         """
         Send a collection of images, representing a door entrance, to server and get back results of similar doors if any.
 
         Args:
-            image_np: numpy array (x, H, W, C) in BGR order (typical from OpenCV/AI2-THOR)
+            whole_img: numpy array (x, H, W, C) in BGR order (typical from OpenCV/AI2-THOR)
+            door_img: just the door image - extracted from the original image using the bounding box
+            complete_only: Whether we want to query complete door transitions (True) or current DirectedDoor registered door (False).
 
         Returns:
             success flag or None if error
@@ -1645,6 +1700,7 @@ class SemanticNavigationClient:
             'shape_d': door_img_stacked.shape,
             'dtype_d': str(door_img_stacked.dtype),
             'bytes_d': door_img_stacked.tobytes(),
+            'complete_only': complete_only,
             'action': "qry_directed_door",
             'module': "path_comparator"
         }
