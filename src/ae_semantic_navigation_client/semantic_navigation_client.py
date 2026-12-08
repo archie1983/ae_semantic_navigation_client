@@ -1478,7 +1478,7 @@ class SemanticNavigationClient:
                     print("AE: Room transition triggered, but not door pictures available: ", [item['track_id'] for item in self.doors_in_current_transition_run.values()])
 
                 # if we're processing a room transition, then we're bound to have something in the DirDoor SNP records. Let's complete them
-                self.complete_directed_door()
+                self.complete_directed_door(self.current_room_type)
 
                 self.reset_seen_objs()
                 self.reset_doors_in_current_transition_run()
@@ -1674,7 +1674,10 @@ class SemanticNavigationClient:
                 and res['qry_results'][0]['similarity'] >= 0.7
                 and res['qry_results'][0]['similarity_d'] >= 0.7):
             ret_val = True
-        print(f"DDR Image analysis: {ret_val} {res['qry_results'][0]}")
+        if len(res['qry_results']) > 0:
+            print(f"DDR Image analysis: {ret_val} {res['qry_results'][0]}")
+        else:
+            print(f"DDR Image analysis: {ret_val} {res}")
 
         return ret_val
 
@@ -2041,7 +2044,7 @@ def load_path(base_dir):
 
 if __name__ == "__main__":
     # Create agent and connect to Jetson
-    agent = SemanticNavigationClient(jetson_ip="192.168.0.109", habitat_id=65)
+    agent = SemanticNavigationClient(jetson_ip="192.168.0.109", habitat_id=858)
 
     # # Object detection in an image
     # pil_image = Image.open("/home/hp20024/robotics/latent_planning/dreamerv3/scene_pics/8.png")

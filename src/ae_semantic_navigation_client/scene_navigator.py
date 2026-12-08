@@ -46,7 +46,7 @@ class SceneNavigator:
     ##
     def open_habitat(self, habitat_id):
         # load required habitat
-        habitat = self.atu.load_proctor_habitat(habitat_id)
+        habitat = self.atu.load_proctor_habitat(habitat_id, from_set="test")
 
         # Launch a controller for the loaded habitat. If we already have a controller,
         # then reset it instead of loading a new one.
