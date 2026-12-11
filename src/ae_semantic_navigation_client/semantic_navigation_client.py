@@ -1585,7 +1585,7 @@ class SemanticNavigationClient:
         # trigger here a transition to a new room - store door images that we may have just seen
         self.prepare_door_pics_and_fpvs_after_door_SNP()
         #self.clear_all_directed_doors_in_db()
-        print("AE: DIRECTED_DOOR_FINDER ended")
+        print("AE: STRAIGHT_WALKER ended")
 
     def do_random_rotation(self):
         """
