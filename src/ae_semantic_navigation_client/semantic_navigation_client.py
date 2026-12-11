@@ -270,7 +270,8 @@ class SNPType(Enum):
     DOOR_FINDER = 2
     PERIMETER_WALKER = 3
     DIRECTED_DOOR_FINDER = 4
-    RANDOM_ROTATOR = 5
+    STRAIGHT_WALKER = 5
+    RANDOM_ROTATOR = 6
 
     def short_code(self):
         if self is SNPType.ROOM_CENTRE_FINDER:
@@ -281,6 +282,8 @@ class SNPType(Enum):
             return "PER"
         elif self is SNPType.DIRECTED_DOOR_FINDER:
             return "DDR"
+        elif self is SNPType.STRAIGHT_WALKER:
+            return "SW"
         return NotImplemented
 
 class SemanticNavigationClient:
@@ -289,6 +292,7 @@ class SemanticNavigationClient:
     RC_NAV_PORT = 5557 # room centre finder
     PER_NAV_PORT = 5558 # perimeter walker
     DDR_NAV_PORT = 5559 # directed door finder
+    SW_NAV_PORT = 5560
     # Images for VPR (Visual Place Recognition)
     IMGS_TO_KEEP = 100
     IMGS_TO_EMBED = 10
@@ -322,11 +326,16 @@ class SemanticNavigationClient:
         self.ddr_socket.connect(f"tcp://{jetson_ip}:{self.DDR_NAV_PORT}")
         print(f"Connected to Jetson DirectedDoor navigation container at {jetson_ip}:{self.DDR_NAV_PORT}")
 
+        self.sw_socket = self.context.socket(zmq.REQ)  # REQuest socket
+        self.sw_socket.connect(f"tcp://{jetson_ip}:{self.SW_NAV_PORT}")
+        print(f"Connected to Jetson StraightWalker navigation container at {jetson_ip}:{self.SW_NAV_PORT}")
+
         # Local AI2-Thor simulation and action generators that talk to Dreamer models on Jetson:
         self.rc_action_gen = ActionGenerator(self.rc_socket)
         self.dr_action_gen = ActionGenerator(self.dr_socket)
         self.per_action_gen = ActionGenerator(self.per_socket)
         self.ddr_action_gen = ActionGenerator(self.ddr_socket)
+        self.sw_action_gen = ActionGenerator(self.sw_socket)
         self.rr_action_gen = RandomRotationActionGen()
         self.current_active_action_gen = None
         self.scene_navigator = SceneNavigator(self.rc_action_gen)
@@ -882,6 +891,8 @@ class SemanticNavigationClient:
             self.per_action_gen.reset()
         elif self.current_active_SNP == SNPType.DIRECTED_DOOR_FINDER:
             self.ddr_action_gen.reset()
+        elif self.current_active_SNP == SNPType.STRAIGHT_WALKER:
+            self.sw_action_gen.reset()
 
     def process_incoming_image_rc(self, pil_image):
         '''
@@ -892,9 +903,13 @@ class SemanticNavigationClient:
         # let's try to ID the room.
         item_infos, objs_in_image, instability_info, room_detection, room_transition_spotted, doors_info = self.process_incoming_image(pil_image)
 
+        if self.current_active_SNP == SNPType.STRAIGHT_WALKER:
+            # implement here interruption when door is near enough that DDR should definitely go through once switched on
+            pass
+
         if room_transition_spotted:
             #print("TRANS RC: ", self.room_type_id_last10, self.prev_room_type, self.current_room_type)
-            print("TRANS RC: ", self.prev_room_type, self.current_room_type)
+            print("TRANS ", self.current_active_SNP.short_code(), ": ", self.prev_room_type, self.current_room_type)
 
         # Not sure what else we might want to do in the room centre finder - at least for now while I'm focussing on environment exploration.
 
@@ -1552,6 +1567,26 @@ class SemanticNavigationClient:
         print("AE: DIRECTED_DOOR_FINDER ended")
         #exit()
 
+    def go_straight_to_boundary(self):
+        """
+        Use remote DreamerV3 model on Jetson to go straight to the point that we're looking at on the boundary of the room
+        :return:
+        """
+        # NOTE: we don't have a separate image processing function for StraightWalker. Instead we share the one with
+        # room center walker, reusing self.process_incoming_image_rc.
+        self.sw_action_gen.set_image_receiver(self.process_incoming_image_rc)
+        self.sw_action_gen.set_client_procedure_for_snp_reset(self.actions_to_do_when_snp_reset)
+        self.current_active_action_gen = self.sw_action_gen
+        self.scene_navigator.set_action_gen(self.current_active_action_gen)
+        self.current_active_SNP = SNPType.STRAIGHT_WALKER
+        print("AE: STRAIGHT_WALKER started")
+        self.scene_navigator.navigate_to_goal()
+        self.current_active_SNP = SNPType.NONE
+        # trigger here a transition to a new room - store door images that we may have just seen
+        self.prepare_door_pics_and_fpvs_after_door_SNP()
+        #self.clear_all_directed_doors_in_db()
+        print("AE: DIRECTED_DOOR_FINDER ended")
+
     def do_random_rotation(self):
         """
         Just rotate in place (yaw) either left or right anything between 45 and 180 degrees.
@@ -2070,6 +2105,7 @@ if __name__ == "__main__":
         #agent.add_main_command(agent.go_to_room_centre)
         #agent.do_random_rotation()
         agent.add_main_command(agent.go_to_perimeter_of_room)
+        agent.add_main_command(agent.go_straight_to_boundary)
         agent.add_main_command(agent.go_to_next_room_directed)
         #agent.do_random_rotation()
         #agent.add_main_command(agent.go_to_next_room)
