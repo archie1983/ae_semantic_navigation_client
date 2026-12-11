@@ -1035,11 +1035,11 @@ class SemanticNavigationClient:
                                 # never switched on DR SNP for this room yet.
                                 ret_val, break_or_not = self.handle_anchor_count_and_special_cmd(anchor_id, metrics,
                                                                                                  pil_image, bbox,
-                                                                                                 msg = "Door unknwon... Interrupting because self.anchor_ids[anchor_id] = " + str(self.anchor_ids[anchor_id]))
+                                                                                                 msg = "Door unknwon... Interrupting because self.anchor_ids[anchor_id] = " + str(self.anchor_ids[anchor_id]) + " (exploring new room)")
                                 if break_or_not: break
                         else:
                             #print("H1.1.2")
-                            # door visible, but not acted upon because anchor registered for the first time
+                            # door visible, but not acted upon because anchor seen less than 2 times. Might only turn away from the door.
                             ret_val, break_or_not = self.handle_anchor_count_and_special_cmd("-1", metrics,
                                                                                              pil_image, bbox,
                                                                                              msg="First anchor door... checking if need to turn away")
@@ -1047,14 +1047,6 @@ class SemanticNavigationClient:
                         #print("H1.2")
                         # if we have a good door in view and the last few steps are not anchored, then remember this anchor
                         self.store_last_x_steps_anchor_view(self.current_room_type)
-                        # TODO: Store this door here into the VectorDB and calculate the direction. Then compare
-                        #    all future door sightings with this embedding and if it is similar, then just keep updating
-                        #    the embedding for this door and keep calculating direction while navigating through it with
-                        #    DirDoor SNP.
-                        door_img = self.crop_bbox_from_pil(pil_image, bbox)
-                        self.store_directed_door(pil_image, door_img, self.current_room_type)
-                        print("AE: PER interrupting to explore a new door: ", metrics)
-                        self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
                         break
                 else:
                     #print("H2")
@@ -1077,13 +1069,13 @@ class SemanticNavigationClient:
         if len(msg) > 0: print(msg)
         if anchor_id != "-1" and self.anchor_ids[anchor_id] > 2:
             self.per_SNP_broke_out_of_loop = True
-            self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
             print("Door unknwon... Interrupting because self.anchor_ids[anchor_id] = ",
                   self.anchor_ids[anchor_id])
 
             # store this door embedding for DDR SNP to direct to
             door_img = self.crop_bbox_from_pil(pil_image, bbox)
             self.store_directed_door(pil_image, door_img, self.current_room_type)
+            self.scene_navigator.interrupt_navigation(self.callback_from_interrupted_snp)
 
             break_or_not = True
         else:
@@ -1092,10 +1084,10 @@ class SemanticNavigationClient:
             # To decide which direction we turn, we need to look at the metrics, which is
             # a dictionary like this: {'occupancy_ratio': 0.7003, 'normalized_offset': 0.4152, 'pixel_offset': 249.12026977539062}
             if metrics['occupancy_ratio'] > 0.90 and metrics['normalized_offset'] < 0.25:
-                if metrics['pixel_offset'] >= 0.0:  # door is to the right
-                    ret_val = {'special_cmd': "TURN90R"}
-                elif metrics['pixel_offset'] < 0.0:  # door is to the left
-                    ret_val = {'special_cmd': "TURN90L"}
+                # if metrics['pixel_offset'] >= 0.0:  # door is to the right
+                #     ret_val = {'special_cmd': "TURN90R"}
+                # elif metrics['pixel_offset'] < 0.0:  # door is to the left
+                #     ret_val = {'special_cmd': "TURN90L"}
                 print("SPECIAL CMD ISSUED: ", ret_val)
                 break_or_not = False
 
